@@ -1,3 +1,32 @@
-[workspace]
-members = ["matrix-gen", "build/kolor", "build/kolor-64", "examples"]
-resolver = "2"
+[package]
+name = "kolor"
+version = "0.2.0"
+authors = ["Karl Bergström <karl.anton.bergstrom@gmail.com>"]
+edition = "2024"
+description = "Color conversions for games & interactive applications."
+keywords = ["game", "color", "colors", "graphics", "rgb"]
+categories = ["graphics", "computer-vision"]
+repository = "https://github.com/kabergstrom/kolor"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+document-features = "0.2"
+glam = { version = "0.30", default-features = false, optional = true }
+num-traits = { version = "0.2", optional = true, default-features = false }
+serde = { optional = true, version = "1", features = ["derive"] }
+
+[features]
+default = ["std-glam", "color-matrices"]
+## Add a bunch of common color spaces.
+color-matrices = []
+## Add support for `serde`'s `Serialize` and `Deserialize` on `kolor` types.
+serde = ["dep:serde", "glam/serde"]
+## Enable `std` support.
+std = []
+## Enable `glam` with `std` support.
+std-glam = ["std", "glam/std"]
+## Enable [`libm`](https://docs.rs/libm) support.
+libm = ["num-traits", "num-traits/libm"]
+## Enable `glam` with `libm` support.
+libm-glam = ["libm", "glam/libm"]
