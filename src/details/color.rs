@@ -3,12 +3,43 @@ use crate::{Float, Vec3};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+/// Error type for color space operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorError {
+    /// Failed to canonicalize custom values to a known standard.
+    CanonicalizationFailed,
+}
+
+impl core::fmt::Display for ColorError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::CanonicalizationFailed => write!(f, "No matching standard values found"),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for ColorError {}
+
+/// Helper function to check if two sets of primaries match within epsilon tolerance.
+fn primaries_match(a: &[[Float; 2]; 3], b: &[[Float; 2]; 3], epsilon: Float) -> bool {
+    a.iter()
+        .zip(b.iter())
+        .all(|(ap, bp)| (ap[0] - bp[0]).abs() < epsilon && (ap[1] - bp[1]).abs() < epsilon)
+}
+
+/// Helper function to check if two XYZ values match within epsilon tolerance.
+fn xyz_match(a: &[Float; 3], b: &[Float; 3], epsilon: Float) -> bool {
+    a.iter()
+        .zip(b.iter())
+        .all(|(av, bv)| (av - bv).abs() < epsilon)
+}
+
 /// Identifies an invertible mapping of colors in a linear [`ColorSpace`].
 #[repr(u8)]
 #[derive(Debug, Copy, Clone, PartialEq, Hash, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum TransformFn {
-    None,
     /// The sRGB transfer functions (aka 'gamma correction').
     Srgb,
     /// Oklab conversion from xyz.
@@ -59,18 +90,18 @@ impl TransformFn {
 
 /// A set of primary colors picked to define an RGB color space.
 #[repr(u8)]
-#[derive(Debug, Copy, Clone, PartialEq, Hash, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
 pub enum RgbPrimaries {
-    // Primaries
-    None,
     /// BT.709 is the sRGB primaries.
     Bt709,
     // BT 2020 uses the same primaries as BT 2100.
     Bt2020,
-    Ap0,
-    Ap1,
+    /// ACES AP0 primaries
+    AcesAp0,
+    /// ACES AP1 primaries
+    AcesAp1,
     /// P3 is the primaries for DCI-P3 and the variations with different white
     /// points.
     P3,
@@ -81,17 +112,18 @@ pub enum RgbPrimaries {
     CieRgb,
     /// The reference XYZ color space
     CieXyz,
+    /// Custom primaries defined as CIE xy chromaticity coordinates for R, G, B
+    Custom([[Float; 2]; 3]),
 }
 impl RgbPrimaries {
     pub const ENUM_COUNT: RgbPrimaries = RgbPrimaries::CieXyz;
 
     pub const fn values(&self) -> &[[Float; 2]; 3] {
         match self {
-            Self::None => &[[0.0; 2]; 3],
             Self::Bt709 => &[[0.64, 0.33], [0.30, 0.60], [0.15, 0.06]],
             Self::Bt2020 => &[[0.708, 0.292], [0.17, 0.797], [0.131, 0.046]],
-            Self::Ap0 => &[[0.7347, 0.2653], [0.0000, 1.0000], [0.0001, -0.0770]],
-            Self::Ap1 => &[[0.713, 0.293], [0.165, 0.830], [0.128, 0.044]],
+            Self::AcesAp0 => &[[0.7347, 0.2653], [0.0000, 1.0000], [0.0001, -0.0770]],
+            Self::AcesAp1 => &[[0.713, 0.293], [0.165, 0.830], [0.128, 0.044]],
             Self::Adobe1998 => &[[0.64, 0.33], [0.21, 0.71], [0.15, 0.06]],
             Self::AdobeWide => &[[0.735, 0.265], [0.115, 0.826], [0.157, 0.018]],
             Self::ProPhoto => &[
@@ -103,20 +135,104 @@ impl RgbPrimaries {
             Self::P3 => &[[0.680, 0.320], [0.265, 0.690], [0.150, 0.060]],
             Self::CieRgb => &[[0.7350, 0.2650], [0.2740, 0.7170], [0.1670, 0.0090]],
             Self::CieXyz => &[[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]],
+            Self::Custom(values) => values,
+        }
+    }
+
+    /// Create RGB primaries from CIE xy chromaticity coordinates.
+    /// Automatically detects and returns known primaries if values match within tolerance.
+    pub fn from_rgb_xy(r: [Float; 2], g: [Float; 2], b: [Float; 2]) -> Self {
+        const EPSILON: Float = 1e-4;
+        let values = [r, g, b];
+
+        // Check against all known primaries
+        let variants = [
+            Self::Bt709,
+            Self::Bt2020,
+            Self::AcesAp0,
+            Self::AcesAp1,
+            Self::Adobe1998,
+            Self::AdobeWide,
+            Self::ProPhoto,
+            Self::Apple,
+            Self::P3,
+            Self::CieRgb,
+            Self::CieXyz,
+        ];
+
+        for variant in &variants {
+            if primaries_match(&values, variant.values(), EPSILON) {
+                return *variant;
+            }
+        }
+
+        Self::Custom(values)
+    }
+
+    /// Try to canonicalize Custom variant to a known one in place.
+    /// Returns Ok(()) if successful (or already canonical), Err if no match found.
+    pub fn canonicalize(&mut self) -> Result<(), ColorError> {
+        if let Self::Custom(values) = self {
+            const EPSILON: Float = 1e-4;
+            let variants = [
+                Self::Bt709,
+                Self::Bt2020,
+                Self::AcesAp0,
+                Self::AcesAp1,
+                Self::Adobe1998,
+                Self::AdobeWide,
+                Self::ProPhoto,
+                Self::Apple,
+                Self::P3,
+                Self::CieRgb,
+                Self::CieXyz,
+            ];
+
+            for variant in &variants {
+                if primaries_match(values, variant.values(), EPSILON) {
+                    *self = *variant;
+                    return Ok(());
+                }
+            }
+            Err(ColorError::CanonicalizationFailed)
+        } else {
+            Ok(()) // Already canonical
         }
     }
 }
+
+impl core::hash::Hash for RgbPrimaries {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        core::mem::discriminant(self).hash(state);
+        if let Self::Custom(values) = self {
+            for primary in values {
+                for coord in primary {
+                    // Handle -0.0 vs 0.0 and NaN cases
+                    let bits: u32 = if *coord == 0.0 {
+                        0u32 // Both -0.0 and 0.0 hash to same value
+                    } else if coord.is_nan() {
+                        u32::MAX // All NaN values hash to same value
+                    } else {
+                        coord.to_bits()
+                    };
+                    bits.hash(state);
+                }
+            }
+        }
+    }
+}
+
+impl Eq for RgbPrimaries {}
 
 /// Defines the color white ("achromatic point") in an RGB color system.
 ///
 /// White points are derived from an "illuminant" which are defined
 /// as some reference lighting condition based on a Spectral Power Distribution.
 #[repr(u8)]
-#[derive(Debug, Copy, Clone, PartialEq, Hash, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
 pub enum WhitePoint {
-    None,
     /// Incandescent/tungsten
     A,
     /// Old direct sunlight at noon
@@ -142,6 +258,8 @@ pub enum WhitePoint {
     F7,
     /// Ultralume 40, Philips TL84
     F11,
+    /// Custom white point defined as CIE XYZ coordinates where Y=1.0
+    Custom([Float; 3]),
 }
 impl WhitePoint {
     pub const ENUM_COUNT: WhitePoint = WhitePoint::F11;
@@ -149,9 +267,8 @@ impl WhitePoint {
     // Pulled from http://www.brucelindbloom.com/index.html?Eqn_ChromAdapt.html
     // Originally from ASTM E308-01 except B which comes from Wyszecki & Stiles, p.
     // 769 P3Dci is something I calculated myself from wikipedia constants
-    pub const fn values(&self) -> &'static [Float; 3] {
+    pub const fn values(&self) -> &[Float; 3] {
         match self {
-            Self::None => &[0.0, 0.0, 0.0],
             Self::A => &[1.09850, 1.00000, 0.35585],
             Self::B => &[0.99072, 1.00000, 0.85223],
             Self::C => &[0.98074, 1.00000, 1.18232],
@@ -166,9 +283,98 @@ impl WhitePoint {
             Self::F2 => &[0.99186, 1.00000, 0.67393],
             Self::F7 => &[0.95041, 1.00000, 1.08747],
             Self::F11 => &[1.00962, 1.00000, 0.64350],
+            Self::Custom(values) => values,
+        }
+    }
+
+    /// Create a white point from CIE xy chromaticity coordinates.
+    /// Converts to XYZ with Y=1.0.
+    /// Automatically detects and returns known white points if values match within tolerance.
+    pub fn from_xy(x: Float, y: Float) -> Self {
+        const EPSILON: Float = 1e-4;
+        let z = 1.0 - x - y;
+        let xyz = [x / y, 1.0, z / y];
+
+        // Check against all known white points
+        let variants = [
+            Self::A,
+            Self::B,
+            Self::C,
+            Self::E,
+            Self::D50,
+            Self::D55,
+            Self::D60,
+            Self::D65,
+            Self::D75,
+            Self::P3Dci,
+            Self::F2,
+            Self::F7,
+            Self::F11,
+        ];
+
+        for variant in &variants {
+            if xyz_match(&xyz, variant.values(), EPSILON) {
+                return *variant;
+            }
+        }
+
+        Self::Custom(xyz)
+    }
+
+    /// Try to canonicalize Custom variant to a known one in place.
+    /// Returns Ok(()) if successful (or already canonical), Err if no match found.
+    pub fn canonicalize(&mut self) -> Result<(), ColorError> {
+        if let Self::Custom(values) = self {
+            const EPSILON: Float = 1e-4;
+            let variants = [
+                Self::A,
+                Self::B,
+                Self::C,
+                Self::E,
+                Self::D50,
+                Self::D55,
+                Self::D60,
+                Self::D65,
+                Self::D75,
+                Self::P3Dci,
+                Self::F2,
+                Self::F7,
+                Self::F11,
+            ];
+
+            for variant in &variants {
+                if xyz_match(values, variant.values(), EPSILON) {
+                    *self = *variant;
+                    return Ok(());
+                }
+            }
+            Err(ColorError::CanonicalizationFailed)
+        } else {
+            Ok(()) // Already canonical
         }
     }
 }
+
+impl core::hash::Hash for WhitePoint {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        core::mem::discriminant(self).hash(state);
+        if let Self::Custom(values) = self {
+            for coord in values {
+                // Handle -0.0 vs 0.0 and NaN cases
+                let bits: u32 = if *coord == 0.0 {
+                    0u32 // Both -0.0 and 0.0 hash to same value
+                } else if coord.is_nan() {
+                    u32::MAX // All NaN values hash to same value
+                } else {
+                    coord.to_bits()
+                };
+                bits.hash(state);
+            }
+        }
+    }
+}
+
+impl Eq for WhitePoint {}
 
 /// A color space defined in data by its [primaries][RgbPrimaries], [white
 /// point][WhitePoint], and an optional [invertible transform
@@ -208,13 +414,14 @@ impl WhitePoint {
 pub struct ColorSpace {
     primaries: RgbPrimaries,
     white_point: WhitePoint,
-    transform_fn: TransformFn,
+    transform_fn: Option<TransformFn>,
 }
+
 impl ColorSpace {
     pub const fn new(
         primaries: RgbPrimaries,
         white_point: WhitePoint,
-        transform_fn: TransformFn,
+        transform_fn: Option<TransformFn>,
     ) -> Self {
         Self {
             primaries,
@@ -227,20 +434,20 @@ impl ColorSpace {
         Self {
             primaries,
             white_point,
-            transform_fn: TransformFn::None,
+            transform_fn: None,
         }
     }
 
     /// Whether the color space has a non-linear transform applied
     pub fn is_linear(&self) -> bool {
-        self.transform_fn == TransformFn::None
+        self.transform_fn.is_none()
     }
 
     pub fn as_linear(&self) -> Self {
         Self {
             primaries: self.primaries,
             white_point: self.white_point,
-            transform_fn: TransformFn::None,
+            transform_fn: None,
         }
     }
 
@@ -252,7 +459,7 @@ impl ColorSpace {
         self.white_point
     }
 
-    pub fn transform_function(&self) -> TransformFn {
+    pub fn transform_function(&self) -> Option<TransformFn> {
         self.transform_fn
     }
 
@@ -262,7 +469,7 @@ impl ColorSpace {
         Self {
             primaries: self.primaries,
             white_point: self.white_point,
-            transform_fn: new_transform,
+            transform_fn: Some(new_transform),
         }
     }
 
@@ -286,19 +493,51 @@ impl ColorSpace {
         }
     }
 
+    /// Create a color space from custom primaries and white point chromaticities.
+    ///
+    /// The primaries should be provided as CIE xy chromaticity coordinates for R, G, B.
+    /// The white point is provided as CIE xy chromaticity coordinates.
+    /// Automatically detects and uses known primaries and white points if values match.
+    pub fn from_primaries_and_white_point(
+        r: [Float; 2],
+        g: [Float; 2],
+        b: [Float; 2],
+        white_x: Float,
+        white_y: Float,
+        transform_fn: Option<TransformFn>,
+    ) -> Self {
+        Self {
+            primaries: RgbPrimaries::from_rgb_xy(r, g, b),
+            white_point: WhitePoint::from_xy(white_x, white_y),
+            transform_fn,
+        }
+    }
+
     /// Creates a CIE LAB color space using this space's white point.
     pub fn to_cie_lab(&self) -> Self {
-        Self::new(RgbPrimaries::CieXyz, self.white_point, TransformFn::CieLab)
+        Self::new(
+            RgbPrimaries::CieXyz,
+            self.white_point,
+            Some(TransformFn::CieLab),
+        )
     }
 
     /// Creates a CIE uvV color space using this space's white point.
     pub fn to_cie_xyy(&self) -> Self {
-        Self::new(RgbPrimaries::CieXyz, self.white_point, TransformFn::CieXyY)
+        Self::new(
+            RgbPrimaries::CieXyz,
+            self.white_point,
+            Some(TransformFn::CieXyY),
+        )
     }
 
     /// Creates a CIE LCh color space using this space's white point.
     pub fn to_cie_lch(&self) -> Self {
-        Self::new(RgbPrimaries::CieXyz, self.white_point, TransformFn::CieLch)
+        Self::new(
+            RgbPrimaries::CieXyz,
+            self.white_point,
+            Some(TransformFn::CieLch),
+        )
     }
 }
 
@@ -312,8 +551,11 @@ pub mod color_spaces {
 
     /// Encoded sRGB is [linear sRGB][LINEAR_SRGB] with the [sRGB
     /// OETF](TransformFn::Srgb) applied (also called 'gamma-compressed').
-    pub const ENCODED_SRGB: ColorSpace =
-        ColorSpace::new(RgbPrimaries::Bt709, WhitePoint::D65, TransformFn::Srgb);
+    pub const ENCODED_SRGB: ColorSpace = ColorSpace::new(
+        RgbPrimaries::Bt709,
+        WhitePoint::D65,
+        Some(TransformFn::Srgb),
+    );
 
     /// BT.709 is a linear encoding in [BT.709 primaries][RgbPrimaries::Bt709]
     /// with a [D65 whitepoint.][WhitePoint::D65]. It's equivalent to [Linear
@@ -322,16 +564,19 @@ pub mod color_spaces {
 
     /// Encoded BT.709 is [BT.709](BT_709) with the [BT.709
     /// OETF](TransformFn::Bt601) applied.
-    pub const ENCODED_BT_709: ColorSpace =
-        ColorSpace::new(RgbPrimaries::Bt709, WhitePoint::D65, TransformFn::Bt601);
+    pub const ENCODED_BT_709: ColorSpace = ColorSpace::new(
+        RgbPrimaries::Bt709,
+        WhitePoint::D65,
+        Some(TransformFn::Bt601),
+    );
 
-    /// ACEScg is a linear encoding in [AP1 primaries][RgbPrimaries::Ap1]
+    /// ACEScg is a linear encoding in [AP1 primaries][RgbPrimaries::AcesAp1]
     /// with a [D60 whitepoint][WhitePoint::D60].
-    pub const ACES_CG: ColorSpace = ColorSpace::linear(RgbPrimaries::Ap1, WhitePoint::D60);
+    pub const ACES_CG: ColorSpace = ColorSpace::linear(RgbPrimaries::AcesAp1, WhitePoint::D60);
 
-    /// ACES2065-1 is a linear encoding in [AP0 primaries][RgbPrimaries::Ap0]
+    /// ACES2065-1 is a linear encoding in [AP0 primaries][RgbPrimaries::AcesAp0]
     /// with a [D60 whitepoint][WhitePoint::D60].
-    pub const ACES_2065_1: ColorSpace = ColorSpace::linear(RgbPrimaries::Ap0, WhitePoint::D60);
+    pub const ACES_2065_1: ColorSpace = ColorSpace::linear(RgbPrimaries::AcesAp0, WhitePoint::D60);
 
     /// CIE RGB is the original RGB space, defined in [CIE RGB
     /// primaries][RgbPrimaries::CieRgb] with white point
@@ -351,14 +596,17 @@ pub mod color_spaces {
 
     /// Encoded BT.2020 is [BT.2020](BT_2020) with the [BT.2020
     /// OETF][TransformFn::Bt601] applied.
-    pub const ENCODED_BT_2020: ColorSpace =
-        ColorSpace::new(RgbPrimaries::Bt2020, WhitePoint::D65, TransformFn::Bt601);
+    pub const ENCODED_BT_2020: ColorSpace = ColorSpace::new(
+        RgbPrimaries::Bt2020,
+        WhitePoint::D65,
+        Some(TransformFn::Bt601),
+    );
 
     /// Encoded BT.2100 PQ is [BT.2020](BT_2020) (equivalent to the linear
     /// BT.2100 space) with the [Perceptual Quantizer inverse
     /// EOTF][TransformFn::Pq] applied.
     pub const ENCODED_BT_2100_PQ: ColorSpace =
-        ColorSpace::new(RgbPrimaries::Bt2020, WhitePoint::D65, TransformFn::Pq);
+        ColorSpace::new(RgbPrimaries::Bt2020, WhitePoint::D65, Some(TransformFn::Pq));
 
     /// Oklab is a non-linear, perceptual encoding in
     /// [XYZ][RgbPrimaries::CieXyz], with a [D65 whitepoint][WhitePoint::D65].
@@ -367,8 +615,11 @@ pub mod color_spaces {
     /// performing blend operations between two colors which you want to be
     /// perceptually pleasing. See [this article](https://bottosson.github.io/posts/oklab/)
     /// for more on why you might want to use the Oklab colorspace.
-    pub const OK_LAB: ColorSpace =
-        ColorSpace::new(RgbPrimaries::CieXyz, WhitePoint::D65, TransformFn::OkLab);
+    pub const OK_LAB: ColorSpace = ColorSpace::new(
+        RgbPrimaries::CieXyz,
+        WhitePoint::D65,
+        Some(TransformFn::OkLab),
+    );
 
     /// Oklch is a non-linear, perceptual encoding in
     /// [XYZ][RgbPrimaries::CieXyz], with a [D65
@@ -380,24 +631,33 @@ pub mod color_spaces {
     /// improved version of an HSL/HSV-style color space. See
     /// [this article](https://bottosson.github.io/posts/oklab/) for more on why
     /// you might want to use the Oklch colorspace.
-    pub const OK_LCH: ColorSpace =
-        ColorSpace::new(RgbPrimaries::CieXyz, WhitePoint::D65, TransformFn::OkLch);
+    pub const OK_LCH: ColorSpace = ColorSpace::new(
+        RgbPrimaries::CieXyz,
+        WhitePoint::D65,
+        Some(TransformFn::OkLch),
+    );
 
     /// ICtCp_PQ is a non-linear encoding in [BT.2020
     /// primaries][RgbPrimaries::Bt2020], with a [D65
     /// whitepoint][WhitePoint::D65], using the PQ transfer function
-    pub const ICT_CP_PQ: ColorSpace =
-        ColorSpace::new(RgbPrimaries::Bt2020, WhitePoint::D65, TransformFn::IctCpPq);
+    pub const ICT_CP_PQ: ColorSpace = ColorSpace::new(
+        RgbPrimaries::Bt2020,
+        WhitePoint::D65,
+        Some(TransformFn::IctCpPq),
+    );
     /// ICtCp_HLG is a non-linear encoding in [BT.2020
     /// primaries][RgbPrimaries::Bt2020], with a [D65
     /// whitepoint][WhitePoint::D65], using the HLG transfer function
-    pub const ICT_CP_HLG: ColorSpace =
-        ColorSpace::new(RgbPrimaries::Bt2020, WhitePoint::D65, TransformFn::IctCpHlg);
+    pub const ICT_CP_HLG: ColorSpace = ColorSpace::new(
+        RgbPrimaries::Bt2020,
+        WhitePoint::D65,
+        Some(TransformFn::IctCpHlg),
+    );
 
     /// Encoded Display P3 is [Display P3][DISPLAY_P3] with the [sRGB
     /// OETF](TransformFn::Srgb) applied.
     pub const ENCODED_DISPLAY_P3: ColorSpace =
-        ColorSpace::new(RgbPrimaries::P3, WhitePoint::D65, TransformFn::Srgb);
+        ColorSpace::new(RgbPrimaries::P3, WhitePoint::D65, Some(TransformFn::Srgb));
 
     /// Display P3 by Apple is a linear encoding in [P3
     /// primaries][RgbPrimaries::P3] with a [D65 white
@@ -469,12 +729,7 @@ pub struct Color {
 }
 impl Color {
     pub const fn new(x: Float, y: Float, z: Float, space: ColorSpace) -> Self {
-        #[cfg(all(feature = "glam", feature = "f64"))]
-        return Self {
-            value: glam::f64::DVec3::new(x, y, z),
-            space,
-        };
-        #[cfg(all(feature = "glam", feature = "f32"))]
+        #[cfg(feature = "glam")]
         return Self {
             value: glam::f32::Vec3::new(x, y, z),
             space,
@@ -492,12 +747,7 @@ impl Color {
 
     /// Equivalent to `Color::new(x, y, z, kolor::spaces::ENCODED_SRGB)`
     pub const fn srgb(x: Float, y: Float, z: Float) -> Self {
-        #[cfg(all(feature = "glam", feature = "f64"))]
-        return Self {
-            value: glam::f64::DVec3::new(x, y, z),
-            space: color_spaces::ENCODED_SRGB,
-        };
-        #[cfg(all(feature = "glam", feature = "f32"))]
+        #[cfg(feature = "glam")]
         return Self {
             value: glam::f32::Vec3::new(x, y, z),
             space: color_spaces::ENCODED_SRGB,
@@ -523,7 +773,7 @@ impl Color {
         if self.space.is_linear() {
             *self
         } else {
-            let transform = ColorTransform::new(self.space.transform_function(), TransformFn::None)
+            let transform = ColorTransform::new(self.space.transform_function(), None)
                 .unwrap_or_else(|| {
                     panic!(
                         "expected transform for {:?}",
@@ -560,15 +810,13 @@ mod test {
 
     #[test]
     fn linear_srgb_to_srgb() {
-        let transform = ColorTransform::new(TransformFn::None, TransformFn::Srgb).unwrap();
+        let transform = ColorTransform::new(None, Some(TransformFn::Srgb)).unwrap();
         let test = Vec3::new(0.35, 0.1, 0.8);
         let result = transform.apply(test, WhitePoint::D65);
         let expected = Vec3::new(0.6262097, 0.34919018, 0.9063317);
         assert!(
             result.abs_diff_eq(expected, 0.001),
-            "{} != {}",
-            result,
-            expected
+            "{result} != {expected}"
         );
     }
 
@@ -589,11 +837,6 @@ mod test {
         let conversion = ColorConversion::new(spaces::ACES_CG, spaces::ENCODED_SRGB);
         let result = conversion.convert(Vec3::new(0.35, 0.1, 0.8));
         let expected = Vec3::new(0.713855624199, 0.271821975708, 0.955197274685);
-        assert!(
-            result.abs_diff_eq(expected, 0.01),
-            "{} != {}",
-            result,
-            expected
-        );
+        assert!(result.abs_diff_eq(expected, 0.01), "{result} != {expected}");
     }
 }

@@ -1,5 +1,4 @@
-//! `kolor` implements conversions between color spaces which use 3-component
-//! vectors.
+//! Implements conversions between color spaces which use 3-component vectors.
 //!
 //! It is intended for use in games or other interactive visual applications,
 //! where it can help implement correct color management and wide color gamut
@@ -89,8 +88,7 @@
 //!
 //! [`LinearColorConversion`][details::conversion::LinearColorConversion] can be
 //! used to generate conversion matrices "offline",
-//! in which case you probably want to use the `f64` feature for better
-//! precision. The precision of the derived matrices won't be perfect, but
+//! The precision of the derived matrices won't be perfect, but
 //! probably good enough for games.
 //!
 //! Conversions between all combinations of built-in primaries and whitepoints
@@ -133,15 +131,7 @@
 //! ### List of Features
 #![doc = document_features::document_features!()]
 #![cfg_attr(not(feature = "std"), no_std)]
-#![allow(unexpected_cfgs)]
 
-#[cfg(all(feature = "f32", feature = "f64"))]
-compile_error!("Only `f32` or `f64` can be selected at a time.");
-
-#[cfg(feature = "f64")]
-pub type Float = f64;
-
-#[cfg(not(feature = "f64"))]
 pub type Float = f32;
 
 pub use details::math::{Mat3, Vec3};
@@ -156,14 +146,7 @@ macro_rules! const_mat3 {
     };
 }
 
-#[cfg(not(feature = "f64"))]
-pub(crate) use core::f32::consts::PI;
-#[cfg(not(feature = "f64"))]
-pub(crate) use core::f32::consts::TAU;
-#[cfg(feature = "f64")]
-pub(crate) use core::f64::consts::PI;
-#[cfg(feature = "f64")]
-pub(crate) use core::f64::consts::TAU;
+pub(crate) use core::f32::consts::{PI, TAU};
 
 pub mod details {
     pub mod cat;
@@ -179,9 +162,16 @@ pub mod details {
     pub mod transform;
     pub mod xyz;
 }
+
+pub use details::*;
+
 #[doc(inline)]
 pub use details::color::color_spaces as spaces;
 #[doc(inline)]
-pub use details::color::{Color, ColorSpace};
+pub use details::color::{Color, ColorError, ColorSpace};
 #[doc(inline)]
-pub use details::conversion::ColorConversion;
+pub use details::conversion::{ColorConversion, LinearColorConversion};
+
+pub mod prelude {
+    pub use crate::details::*;
+}
